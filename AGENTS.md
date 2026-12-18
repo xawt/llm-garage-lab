@@ -26,6 +26,9 @@ independent LLM experiments.
 
 - Branches: `<type>/<short-kebab-description>`, e.g. `feat/rag-playground`. Never commit
   to `main` directly; merge PRs with a merge commit, never squash or rebase.
-- Atomic commits: one logical change per commit. Plain, imperative commit messages.
+- Atomic commits: one logical change per commit.
+- Commit messages follow Conventional Commits, with the experiment folder as the scope:
+  `feat(prompt-eval-job-ads): add scoring script`. Changes that touch the whole repo
+  have no scope: `docs: update experiments table`.
 - Stage files by name; never `git add .` or `git add -A`.
 - No AI attribution in commits or PRs.
