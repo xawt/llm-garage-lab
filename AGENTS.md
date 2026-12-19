@@ -22,6 +22,13 @@ independent LLM experiments.
 - This repo is public. API keys go in a gitignored `.env` inside the experiment folder.
 - Never commit, log or print secrets. Commit a `.env.example` with empty values instead.
 
+## Data
+
+- Downloaded or generated data (job ads, model outputs, caches) never goes to git: the
+  repo is public and the data may belong to others.
+- Keep the data folder in git with a `.gitkeep`, and ignore its contents in the
+  experiment's own `.gitignore`, e.g. `data/raw/*` and `!data/raw/.gitkeep`.
+
 ## Git
 
 - Branches: `<type>/<short-kebab-description>`, e.g. `feat/rag-playground`. Never commit

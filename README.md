@@ -22,8 +22,7 @@ somewhere in between.
 
 | Experiment | What it does | Stack | Status |
 | --- | --- | --- | --- |
-| [example-experiment](./example-experiment/) | Short description of the experiment | Python, Claude API | 🧪 in progress |
-| _next-experiment_ | _coming soon_ | – | 💡 idea |
+| [prompt-eval-job-ads](./prompt-eval-job-ads/) | Compare prompt variants on a set of job ads | Python, Apify | 🧪 in progress |
 
 Status: 💡 idea · 🧪 in progress · ✅ done · 🗄️ shelved
 
