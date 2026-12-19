@@ -56,6 +56,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         help="a LinkedIn job search URL to use instead of keywords; repeat for more than one",
     )
+    parser.add_argument(
+        "--verbose", action="store_true", help="show the actor's full log from Apify"
+    )
     args = parser.parse_args(argv)
     if not args.keywords and not args.search_url:
         parser.error("give --keywords or --search-url")
@@ -88,15 +91,22 @@ def output_path(keywords: str | None, now: datetime) -> Path:
     return RAW_DIR / f"{now:%Y-%m-%d_%H%M%S}_{slug or 'search'}.jsonl"
 
 
-def download(token: str, run_input: dict) -> list[dict]:
-    """Run the actor and return the items from its dataset."""
+def download(token: str, run_input: dict, *, verbose: bool = False) -> list[dict]:
+    """Run the actor, print its final status message and return its dataset items.
+
+    The actor's full log is shown only when verbose is true.
+    """
     client = ApifyClient(token)
     try:
-        run = client.actor(ACTOR_ID).call(run_input=run_input)
+        run = client.actor(ACTOR_ID).call(
+            run_input=run_input, logger="default" if verbose else None
+        )
         if run is None:
             raise DownloadError("the Apify run did not start")
         if run.status != "SUCCEEDED":
             raise DownloadError(f"the Apify run ended with status {run.status}")
+        if run.status_message:
+            print(run.status_message)
         return list(client.dataset(run.default_dataset_id).iterate_items())
     except ApifyClientError as error:
         raise DownloadError(f"Apify error: {error}") from error
@@ -120,10 +130,11 @@ def run(argv: list[str] | None = None) -> None:
             f"APIFY_TOKEN is missing: copy .env.example to .env in {PROJECT_DIR} and fill it in",
             exit_code=2,
         )
-    items = download(token, build_run_input(args))
+    items = download(token, build_run_input(args), verbose=args.verbose)
     path = output_path(args.keywords, datetime.now())
     write_jsonl(items, path)
-    print(f"Saved {len(items)} ads to {path.relative_to(PROJECT_DIR)}")
+    noun = "ad" if len(items) == 1 else "ads"
+    print(f"Saved {len(items)} {noun} to {path.relative_to(PROJECT_DIR)}")
 
 
 def main() -> None:
