@@ -1,0 +1,36 @@
+[project]
+name = "prompt-eval-job-ads"
+version = "0.1.0"
+description = "Evaluate prompts on LinkedIn job ads."
+authors = [
+    { name = "Jarek", email = "9482128+xawt@users.noreply.github.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "apify-client>=3.6.1",
+    "python-dotenv>=1.2.4",
+]
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ANN", "D1"]
+ignore = ["D107"]  # __init__ is covered by the class docstring
+
+[tool.ruff.lint.flake8-annotations]
+mypy-init-return = true
+
+[tool.ty.terminal]
+error-on-warning = true
