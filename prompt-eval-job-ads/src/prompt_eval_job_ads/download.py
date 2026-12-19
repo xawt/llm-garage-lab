@@ -57,6 +57,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="a LinkedIn job search URL to use instead of keywords; repeat for more than one",
     )
     parser.add_argument(
+        "--under-10-applicants",
+        action="store_true",
+        help="only ads with fewer than 10 applicants so far",
+    )
+    parser.add_argument(
         "--verbose", action="store_true", help="show the actor's full log from Apify"
     )
     args = parser.parse_args(argv)
@@ -82,6 +87,8 @@ def build_run_input(args: argparse.Namespace) -> dict:
         run_input["workplaceTypes"] = args.workplace
     if args.search_url:
         run_input["searchUrls"] = args.search_url
+    if args.under_10_applicants:
+        run_input["under10Applicants"] = True
     return run_input
 
 
