@@ -22,7 +22,7 @@ somewhere in between.
 
 | Experiment | What it does | Stack | Status |
 | --- | --- | --- | --- |
-| [prompt-eval-job-ads](./prompt-eval-job-ads/) | Compare prompt variants on a set of job ads | – | 💡 idea |
+| [prompt-eval-job-ads](./prompt-eval-job-ads/) | Compare prompt variants on a set of job ads | Python, Apify | 🧪 in progress |
 
 Status: 💡 idea · 🧪 in progress · ✅ done · 🗄️ shelved
 
