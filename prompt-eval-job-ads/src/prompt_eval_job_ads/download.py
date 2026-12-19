@@ -62,6 +62,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="only ads with fewer than 10 applicants so far",
     )
     parser.add_argument(
+        "--no-skip",
+        action="store_true",
+        help="also return ads that are already in data/raw/ (by default they're skipped)",
+    )
+    parser.add_argument(
         "--verbose", action="store_true", help="show the actor's full log from Apify"
     )
     args = parser.parse_args(argv)
@@ -72,8 +77,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def build_run_input(args: argparse.Namespace) -> dict:
-    """Turn the command line arguments into the actor's run input."""
+def build_run_input(args: argparse.Namespace, skip_ids: list[str]) -> dict:
+    """Turn the command line arguments into the actor's run input.
+
+    The ads in skip_ids are neither returned nor charged by the actor.
+    """
     run_input: dict = {
         "maxJobsPerSearch": args.limit,
         "postedWithin": args.posted_within,
@@ -89,7 +97,33 @@ def build_run_input(args: argparse.Namespace) -> dict:
         run_input["searchUrls"] = args.search_url
     if args.under_10_applicants:
         run_input["under10Applicants"] = True
+    if skip_ids:
+        run_input["skipJobIds"] = skip_ids
     return run_input
+
+
+def known_job_ids(raw_dir: Path) -> list[str]:
+    """Return the sorted IDs of all ads saved in raw_dir's JSONL files.
+
+    Lines that aren't valid JSON or have no "id" are ignored, with a warning on stderr.
+    """
+    ids: set[str] = set()
+    bad_lines = 0
+    for path in sorted(raw_dir.glob("*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                job_id = json.loads(line).get("id")
+            except json.JSONDecodeError, AttributeError:
+                job_id = None
+            if job_id:
+                ids.add(str(job_id))
+            else:
+                bad_lines += 1
+    if bad_lines:
+        print(f"warning: ignored {bad_lines} lines without an ad ID in {raw_dir}", file=sys.stderr)
+    return sorted(ids)
 
 
 def output_path(keywords: str | None, now: datetime) -> Path:
@@ -137,7 +171,13 @@ def run(argv: list[str] | None = None) -> None:
             f"APIFY_TOKEN is missing: copy .env.example to .env in {PROJECT_DIR} and fill it in",
             exit_code=2,
         )
-    items = download(token, build_run_input(args), verbose=args.verbose)
+    skip_ids = [] if args.no_skip else known_job_ids(RAW_DIR)
+    if skip_ids:
+        print(f"Skipping {len(skip_ids)} ads already in data/raw/")
+    items = download(token, build_run_input(args, skip_ids), verbose=args.verbose)
+    if not items:
+        print("No new ads found; nothing saved")
+        return
     path = output_path(args.keywords, datetime.now())
     write_jsonl(items, path)
     noun = "ad" if len(items) == 1 else "ads"
