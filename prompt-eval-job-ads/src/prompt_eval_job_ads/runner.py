@@ -1,0 +1,232 @@
+"""Run every task (prompt + JSON schema) from a config on every job ad through `claude -p`."""
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+TIMEOUT_S = 120
+ATTEMPTS = 2  # the first call plus one retry
+
+
+class ConfigError(Exception):
+    """The config or a file it names is missing or invalid."""
+
+
+@dataclass(frozen=True)
+class Task:
+    """One prompt with its schema, run on every ad."""
+
+    name: str
+    prompt: str
+    schema: str  # compact JSON, as passed to --json-schema
+    prompt_hash: str
+
+
+@dataclass(frozen=True)
+class Config:
+    """The runner config, with paths resolved against the config file's folder."""
+
+    inputs: list[Path]
+    output: Path
+    id_field: str
+    text_field: str
+    model: str
+    tasks: list[Task]
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the command line."""
+    parser = argparse.ArgumentParser(
+        prog="runner",
+        description="Run every task from the config on every job ad through `claude -p`.",
+    )
+    parser.add_argument("config", type=Path, help="path to the config JSON, e.g. config.json")
+    parser.add_argument("--limit", type=int, help="process only the first N ads")
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be at least 1")
+    return args
+
+
+def prompt_hash(prompt: str, schema: str) -> str:
+    """Return a short hash of the prompt and schema text, so edits count as a new task."""
+    return hashlib.sha256(f"{prompt}\0{schema}".encode()).hexdigest()[:12]
+
+
+def load_config(path: Path) -> Config:
+    """Read the config and check that every file it names exists and every schema is JSON."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as e:
+        raise ConfigError(f"config not found: {path}") from e
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"config is not valid JSON: {path}: {e}") from e
+
+    base = path.resolve().parent
+    try:
+        pattern = raw["input"]
+        inputs = [Path(p) for p in sorted(glob.glob(str(base / pattern)))]
+        inputs = [p for p in inputs if p.is_file()]
+        if not inputs:
+            raise ConfigError(f"no input files match: {pattern}")
+
+        tasks = []
+        for t in raw["tasks"]:
+            prompt_path, schema_path = base / t["prompt"], base / t["schema"]
+            for p in (prompt_path, schema_path):
+                if not p.is_file():
+                    raise ConfigError(f"task {t['name']!r}: file not found: {p}")
+            prompt = prompt_path.read_text(encoding="utf-8")
+            try:
+                schema = json.dumps(json.loads(schema_path.read_text(encoding="utf-8")))
+            except json.JSONDecodeError as e:
+                raise ConfigError(f"task {t['name']!r}: schema is not valid JSON: {e}") from e
+            tasks.append(Task(t["name"], prompt, schema, prompt_hash(prompt, schema)))
+        if not tasks:
+            raise ConfigError("config has no tasks")
+
+        return Config(
+            inputs=inputs,
+            output=base / raw["output"],
+            id_field=raw["id_field"],
+            text_field=raw["text_field"],
+            model=raw["model"],
+            tasks=tasks,
+        )
+    except KeyError as e:
+        raise ConfigError(f"config is missing the key {e}") from e
+
+
+def read_offers(paths: list[Path]) -> Iterator[dict[str, Any]]:
+    """Yield ads from JSONL files line by line, skipping lines that aren't JSON objects."""
+    for path in paths:
+        with path.open(encoding="utf-8") as f:
+            for n, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    offer = json.loads(line)
+                except json.JSONDecodeError:
+                    offer = None
+                if isinstance(offer, dict):
+                    yield offer
+                else:
+                    print(f"warning: skipping bad line {path.name}:{n}", file=sys.stderr)
+
+
+def done_keys(output: Path) -> set[tuple[str, str, str, str]]:
+    """Return the (offer_id, task, prompt_hash, model) keys that already succeeded."""
+    keys: set[tuple[str, str, str, str]] = set()
+    if not output.exists():
+        return keys
+    for rec in read_offers([output]):
+        if rec.get("error") is None:
+            keys.add((str(rec["offer_id"]), rec["task"], rec["prompt_hash"], rec["model"]))
+    return keys
+
+
+def call_claude(task: Task, text: str, model: str) -> tuple[Any, float | None, str | None]:
+    """Run one task on one ad text; return (output, cost_usd, error)."""
+    argv = [
+        "claude", "-p", task.prompt,
+        "--output-format", "json",
+        "--json-schema", task.schema,
+        "--model", model,
+        "--tools", "",
+        "--restricted",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+    ]  # fmt: skip
+    env = {**os.environ, "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
+    try:
+        proc = subprocess.run(
+            argv, input=text, capture_output=True, text=True, timeout=TIMEOUT_S, env=env
+        )
+    except subprocess.TimeoutExpired:
+        return None, None, f"timeout after {TIMEOUT_S} s"
+    except FileNotFoundError:
+        return None, None, "claude CLI not found on PATH"
+
+    try:
+        result = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        result = None
+    if not isinstance(result, dict):
+        detail = (proc.stderr or proc.stdout).strip()[-300:]
+        return None, None, f"exit {proc.returncode}, no JSON result: {detail}"
+
+    cost = result.get("total_cost_usd")
+    if proc.returncode != 0 or result.get("is_error"):
+        detail = str(result.get("result") or result.get("subtype") or "")[:300]
+        return None, cost, f"exit {proc.returncode}, is_error: {detail}"
+    if "structured_output" not in result:
+        return None, cost, "no structured_output in the result"
+    return result["structured_output"], cost, None
+
+
+def run(argv: list[str] | None = None) -> int:
+    """Process the ads and return the exit code: 0 if every call succeeded, 1 otherwise."""
+    args = parse_args(argv)
+    cfg = load_config(args.config)
+    done = done_keys(cfg.output)
+    cfg.output.parent.mkdir(parents=True, exist_ok=True)
+
+    ok = failed = skipped = 0
+    cost_total = 0.0
+    with cfg.output.open("a", encoding="utf-8") as out:
+        for i, offer in enumerate(read_offers(cfg.inputs)):
+            if args.limit is not None and i >= args.limit:
+                break
+            offer_id = str(offer.get(cfg.id_field))
+            text = offer.get(cfg.text_field)
+            for task in cfg.tasks:
+                if (offer_id, task.name, task.prompt_hash, cfg.model) in done:
+                    skipped += 1
+                    continue
+                output, cost, error = None, None, f"ad has no {cfg.text_field!r} text"
+                if isinstance(text, str) and text.strip():
+                    for _ in range(ATTEMPTS):
+                        output, cost, error = call_claude(task, text, cfg.model)
+                        cost_total += cost or 0.0
+                        if error is None:
+                            break
+                record = {
+                    "offer_id": offer_id,
+                    "task": task.name,
+                    "prompt_hash": task.prompt_hash,
+                    "model": cfg.model,
+                    "output": output,
+                    "error": error,
+                    "cost_usd": cost,
+                }
+                out.write(json.dumps(record, ensure_ascii=False) + "\n")
+                out.flush()
+                if error is None:
+                    ok += 1
+                    print(f"ok      {offer_id} {task.name}")
+                else:
+                    failed += 1
+                    print(f"failed  {offer_id} {task.name}: {error}", file=sys.stderr)
+
+    print(
+        f"Done: {ok} ok, {failed} failed, {skipped} skipped, "
+        f"${cost_total:.4f} spent; results in {cfg.output}"
+    )
+    return 1 if failed else 0
+
+
+def main() -> None:
+    """Entry point for `uv run runner`."""
+    try:
+        sys.exit(run())
+    except ConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
