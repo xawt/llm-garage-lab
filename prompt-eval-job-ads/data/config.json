@@ -1,0 +1,8 @@
+{
+  "input": "data/raw/*.jsonl",
+  "output": "data/results/results.jsonl",
+  "id_field": "id",
+  "text_field": "description",
+  "model": "sonnet",
+  "tasks": ["level", "salary", "skills"]
+}

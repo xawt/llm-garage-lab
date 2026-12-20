@@ -7,11 +7,17 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = PROJECT_DIR / "data" / "config.json"
+TASKS_DIR = PROJECT_DIR / "data" / "tasks"
 TIMEOUT_S = 120
 ATTEMPTS = 2  # the first call plus one retry
 
@@ -25,6 +31,8 @@ class Task:
     """One prompt with its schema, run on every ad."""
 
     name: str
+    prompt_path: str  # relative to the experiment folder
+    schema_path: str
     prompt: str
     schema: str  # compact JSON, as passed to --json-schema
     prompt_hash: str
@@ -32,7 +40,7 @@ class Task:
 
 @dataclass(frozen=True)
 class Config:
-    """The runner config, with paths resolved against the config file's folder."""
+    """The runner config, with paths resolved against the experiment folder."""
 
     inputs: list[Path]
     output: Path
@@ -48,7 +56,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         prog="runner",
         description="Run every task from the config on every job ad through `claude -p`.",
     )
-    parser.add_argument("config", type=Path, help="path to the config JSON, e.g. config.json")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG,
+        help="path to the config JSON (default: data/config.json)",
+    )
     parser.add_argument("--limit", type=int, help="process only the first N ads")
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 1:
@@ -61,6 +74,27 @@ def prompt_hash(prompt: str, schema: str) -> str:
     return hashlib.sha256(f"{prompt}\0{schema}".encode()).hexdigest()[:12]
 
 
+def rel(path: Path) -> str:
+    """Return a path relative to the experiment folder, for messages and records."""
+    return str(path.relative_to(PROJECT_DIR)) if path.is_relative_to(PROJECT_DIR) else str(path)
+
+
+def load_task(name: str) -> Task:
+    """Read data/tasks/<name>/prompt.md and schema.json, checking the schema is valid JSON."""
+    prompt_path, schema_path = TASKS_DIR / name / "prompt.md", TASKS_DIR / name / "schema.json"
+    for p in (prompt_path, schema_path):
+        if not p.is_file():
+            raise ConfigError(f"task {name!r}: file not found: {rel(p)}")
+    prompt = prompt_path.read_text(encoding="utf-8")
+    try:
+        schema = json.dumps(json.loads(schema_path.read_text(encoding="utf-8")))
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"task {name!r}: schema is not valid JSON: {e}") from e
+    return Task(
+        name, rel(prompt_path), rel(schema_path), prompt, schema, prompt_hash(prompt, schema)
+    )
+
+
 def load_config(path: Path) -> Config:
     """Read the config and check that every file it names exists and every schema is JSON."""
     try:
@@ -70,39 +104,45 @@ def load_config(path: Path) -> Config:
     except json.JSONDecodeError as e:
         raise ConfigError(f"config is not valid JSON: {path}: {e}") from e
 
-    base = path.resolve().parent
     try:
         pattern = raw["input"]
-        inputs = [Path(p) for p in sorted(glob.glob(str(base / pattern)))]
+        inputs = [Path(p) for p in sorted(glob.glob(str(PROJECT_DIR / pattern)))]
         inputs = [p for p in inputs if p.is_file()]
         if not inputs:
             raise ConfigError(f"no input files match: {pattern}")
 
-        tasks = []
-        for t in raw["tasks"]:
-            prompt_path, schema_path = base / t["prompt"], base / t["schema"]
-            for p in (prompt_path, schema_path):
-                if not p.is_file():
-                    raise ConfigError(f"task {t['name']!r}: file not found: {p}")
-            prompt = prompt_path.read_text(encoding="utf-8")
-            try:
-                schema = json.dumps(json.loads(schema_path.read_text(encoding="utf-8")))
-            except json.JSONDecodeError as e:
-                raise ConfigError(f"task {t['name']!r}: schema is not valid JSON: {e}") from e
-            tasks.append(Task(t["name"], prompt, schema, prompt_hash(prompt, schema)))
-        if not tasks:
+        names = raw["tasks"]
+        if not names:
             raise ConfigError("config has no tasks")
+        if len(set(names)) != len(names):
+            raise ConfigError("config lists a task more than once")
 
         return Config(
             inputs=inputs,
-            output=base / raw["output"],
+            output=PROJECT_DIR / raw["output"],
             id_field=raw["id_field"],
             text_field=raw["text_field"],
             model=raw["model"],
-            tasks=tasks,
+            tasks=[load_task(n) for n in names],
         )
     except KeyError as e:
         raise ConfigError(f"config is missing the key {e}") from e
+
+
+def save_snapshots(tasks: list[Task], output: Path) -> None:
+    """Save each prompt version once, as prompts/<hash>.json next to the results file."""
+    folder = output.parent / "prompts"
+    folder.mkdir(parents=True, exist_ok=True)
+    for task in tasks:
+        path = folder / f"{task.prompt_hash}.json"
+        if not path.exists():
+            snapshot = {
+                "task": task.name,
+                "prompt_hash": task.prompt_hash,
+                "prompt": task.prompt,
+                "schema": json.loads(task.schema),
+            }
+            path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
 
 
 def read_offers(paths: list[Path]) -> Iterator[dict[str, Any]]:
@@ -133,8 +173,10 @@ def done_keys(output: Path) -> set[tuple[str, str, str, str]]:
     return keys
 
 
-def call_claude(task: Task, text: str, model: str) -> tuple[Any, float | None, str | None]:
-    """Run one task on one ad text; return (output, cost_usd, error)."""
+def call_claude(
+    task: Task, text: str, model: str, cwd: str
+) -> tuple[Any, float | None, str | None]:
+    """Run one task on one ad text in an empty folder; return (output, cost_usd, error)."""
     argv = [
         "claude", "-p", task.prompt,
         "--output-format", "json",
@@ -148,7 +190,13 @@ def call_claude(task: Task, text: str, model: str) -> tuple[Any, float | None, s
     env = {**os.environ, "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
     try:
         proc = subprocess.run(
-            argv, input=text, capture_output=True, text=True, timeout=TIMEOUT_S, env=env
+            argv,
+            input=text,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_S,
+            env=env,
+            cwd=cwd,
         )
     except subprocess.TimeoutExpired:
         return None, None, f"timeout after {TIMEOUT_S} s"
@@ -177,11 +225,12 @@ def run(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cfg = load_config(args.config)
     done = done_keys(cfg.output)
-    cfg.output.parent.mkdir(parents=True, exist_ok=True)
+    save_snapshots(cfg.tasks, cfg.output)
 
     ok = failed = skipped = 0
     cost_total = 0.0
-    with cfg.output.open("a", encoding="utf-8") as out:
+    # claude runs in an empty folder, so it finds no project files such as CLAUDE.md
+    with tempfile.TemporaryDirectory() as empty_dir, cfg.output.open("a", encoding="utf-8") as out:
         for i, offer in enumerate(read_offers(cfg.inputs)):
             if args.limit is not None and i >= args.limit:
                 break
@@ -191,21 +240,27 @@ def run(argv: list[str] | None = None) -> int:
                 if (offer_id, task.name, task.prompt_hash, cfg.model) in done:
                     skipped += 1
                     continue
+                created_at = datetime.now().isoformat(timespec="seconds")
+                started = time.monotonic()
                 output, cost, error = None, None, f"ad has no {cfg.text_field!r} text"
                 if isinstance(text, str) and text.strip():
                     for _ in range(ATTEMPTS):
-                        output, cost, error = call_claude(task, text, cfg.model)
+                        output, cost, error = call_claude(task, text, cfg.model, empty_dir)
                         cost_total += cost or 0.0
                         if error is None:
                             break
                 record = {
                     "offer_id": offer_id,
                     "task": task.name,
+                    "prompt": task.prompt_path,
+                    "schema": task.schema_path,
                     "prompt_hash": task.prompt_hash,
                     "model": cfg.model,
                     "output": output,
                     "error": error,
                     "cost_usd": cost,
+                    "duration_s": round(time.monotonic() - started, 2),
+                    "created_at": created_at,
                 }
                 out.write(json.dumps(record, ensure_ascii=False) + "\n")
                 out.flush()
@@ -218,13 +273,13 @@ def run(argv: list[str] | None = None) -> int:
 
     print(
         f"Done: {ok} ok, {failed} failed, {skipped} skipped, "
-        f"${cost_total:.4f} spent; results in {cfg.output}"
+        f"${cost_total:.4f} spent; results in {rel(cfg.output)}"
     )
     return 1 if failed else 0
 
 
 def main() -> None:
-    """Entry point for `uv run runner`."""
+    """Entry point for `uv run runner [--config data/config.json]`."""
     try:
         sys.exit(run())
     except ConfigError as e:
