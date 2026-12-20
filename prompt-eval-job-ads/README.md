@@ -17,17 +17,26 @@ LinkedIn ──uv run download──▶ data/raw/*.jsonl ──uv run runner─�
 
 1. **Download** – `uv run download` fetches job ads from LinkedIn through Apify and saves
    them to `data/raw/`.
-2. **Run tasks** – `uv run runner config.json` sends each ad to each task in the config.
-   A task is a prompt (`data/prompts/*.md`) plus a JSON Schema for the answer
-   (`data/schemas/*.json`), e.g. seniority level, salary, skills. Each call is a separate
+2. **Run tasks** – `uv run runner` sends each ad to each task listed in `data/config.json`.
+   A task is a folder in `data/tasks/` with a prompt (`prompt.md`) and a JSON Schema for the
+   answer (`schema.json`), e.g. seniority level, salary, skills. Each call is a separate
    `claude -p` run with no tools and no `CLAUDE.md`.
 3. **Collect** – every answer is appended as one JSON line with the ad ID, the task, a hash of
-   the prompt version, the model, the parsed answer, any error and the cost. A rerun skips
+   the prompt version, the model, the parsed answer, any error, the cost and the time taken. A rerun skips
    answers it already has, so you can stop and resume, or edit one prompt and rerun only that.
 4. **Compare** (next step) – check the answers of different prompt versions and models
    against hand-labelled ads.
 
-Ads and results never go to git; prompts, schemas and the config do.
+```text
+data/
+  config.json              which ads, which model, which tasks
+  tasks/<name>/prompt.md   the prompt for one task
+  tasks/<name>/schema.json the JSON Schema its answer must match
+  raw/                     downloaded ads            (not in git)
+  results/                 answers + prompt versions (not in git)
+```
+
+Ads and results never go to git; the config and tasks do.
 
 ## Setup
 
@@ -115,20 +124,22 @@ them and must not end up in this public repo. Only `data/raw/.gitkeep` is tracke
 
 ## Running prompts on the ads
 
-`uv run runner` sends every ad to every task in `config.json` through `claude -p` and
+`uv run runner` sends every ad to every task in `data/config.json` through `claude -p` and
 appends one result line per ad × task to `data/results/results.jsonl`. It needs the
-[Claude Code](https://claude.com/claude-code) CLI on your `PATH`, logged in.
+[Claude Code](https://claude.com/claude-code) CLI on your `PATH`, logged in. It works from
+any folder inside the experiment.
 
 ```sh
-uv run runner config.json --limit 2   # try it on 2 ads first (6 calls)
-uv run runner config.json             # all ads in data/raw/
+uv run runner --limit 2                          # try it on 2 ads first (6 calls)
+uv run runner                                    # all ads in data/raw/
+uv run runner --config data/config-haiku.json    # another config, e.g. a different model
 ```
 
 ```text
 ok      4492736757 level
 ok      4492736757 salary
 ...
-Done: 6 ok, 0 failed, 0 skipped, $0.1185 spent; results in .../data/results/results.jsonl
+Done: 6 ok, 0 failed, 0 skipped, $0.1185 spent; results in data/results/results.jsonl
 ```
 
 ### Config
@@ -140,9 +151,7 @@ Done: 6 ok, 0 failed, 0 skipped, $0.1185 spent; results in .../data/results/resu
   "id_field": "id",
   "text_field": "description",
   "model": "sonnet",
-  "tasks": [
-    { "name": "level", "prompt": "data/prompts/level.md", "schema": "data/schemas/level.json" }
-  ]
+  "tasks": ["level", "salary", "skills"]
 }
 ```
 
@@ -152,10 +161,22 @@ Done: 6 ok, 0 failed, 0 skipped, $0.1185 spent; results in .../data/results/resu
 | `output` | JSONL file the results are appended to |
 | `id_field` / `text_field` | which ad fields hold the ID and the text sent to the model |
 | `model` | passed to `claude --model` (`sonnet`, `opus`, `haiku` or a full model name) |
-| `tasks` | `name`, a prompt file (`.md`) and a JSON Schema the answer must match |
+| `tasks` | task names: folders in `data/tasks/` |
 
-Paths are relative to the config file. Before it starts, the runner checks that every file
-exists and every schema is valid JSON.
+Paths are relative to the experiment folder. Before it starts, the runner checks that every
+task folder has `prompt.md` and `schema.json` and that every schema is valid JSON.
+
+### Tasks
+
+A task is a folder: `data/tasks/level/prompt.md` and `data/tasks/level/schema.json`.
+
+- **New task:** add a folder and put its name in `tasks`.
+- **New version to compare:** copy `level/` to `level-v2/`, edit it, and list both tasks.
+- **Editing a task in place** also works: its results get a new `prompt_hash`, so old and
+  new answers stay apart.
+
+Every prompt should tell the model the ad is data, not instructions, and to answer `null`
+or `"unknown"` rather than guess.
 
 ### How a task runs
 
@@ -166,29 +187,35 @@ claude -p <prompt> --output-format json --json-schema <schema> --model <model> \
   --tools "" --restricted --strict-mcp-config --no-session-persistence
 ```
 
-with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, so no tools, MCP servers or `CLAUDE.md` files
-affect the answer. A call succeeds when it exits with 0, `is_error` is false and the result
-has `structured_output`. A failed call is retried once, then its error is saved and the
-runner moves on; it exits with 1 if any call failed. Every prompt tells the model the ad
-is data, not instructions, and to answer `null` or `"unknown"` rather than guess.
+It runs in an empty temporary folder with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, so no tools,
+MCP servers or `CLAUDE.md` files affect the answer. A call succeeds when it exits with 0,
+`is_error` is false and the result has `structured_output`. A failed call is retried once,
+then its error is saved and the runner moves on; it exits with 1 if any call failed.
 
 ### Results
 
 One line per ad × task:
 
 ```json
-{"offer_id": "4492736757", "task": "level", "prompt_hash": "2ca8ded1a62f", "model": "sonnet",
+{"offer_id": "4492736757", "task": "level",
+ "prompt": "data/tasks/level/prompt.md", "schema": "data/tasks/level/schema.json",
+ "prompt_hash": "2ca8ded1a62f", "model": "sonnet",
  "output": {"level": "senior", "evidence": "4+ years in software engineering or ML..."},
- "error": null, "cost_usd": 0.0236}
+ "error": null, "cost_usd": 0.0236, "duration_s": 3.3, "created_at": "2026-12-20T14:10:35"}
 ```
 
 `prompt_hash` is a hash of the prompt and schema text. A rerun skips results that
 succeeded with the same `offer_id`, `task`, `prompt_hash` and `model`; editing a prompt or
-schema, or changing the model, runs that task again. Results stay out of git, like the ads.
+schema, or changing the model, runs that task again.
+
+The first time a version is used, its prompt and schema are saved to
+`data/results/prompts/<prompt_hash>.json`, so you can see which text gave an old answer
+even after editing the task.
 
 ### Cost
 
-With Sonnet, about $0.01–0.03 per call, so roughly $0.06 per ad for the three tasks.
+About $0.02 per call with Sonnet (roughly $0.06 per ad for three tasks) and about $0.001
+with Haiku.
 
 ## Development
 
