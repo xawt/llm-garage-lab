@@ -4,5 +4,9 @@
   "id_field": "id",
   "text_field": "description",
   "model": "haiku",
-  "tasks": ["level", "salary", "skills"]
+  "tasks": ["level", "salary", "skills"],
+  "grader": {
+    "model": "claude-opus-5-5",
+    "output": "data/results/grades.jsonl"
+  }
 }
