@@ -5,14 +5,17 @@ ads and compare how well each one does.
 
 ## Status
 
-🧪 In progress. Done: the downloader and the runner. Next: scoring the results against
-hand-labelled ads.
+🧪 In progress. Done: the downloader, the runner and the grader. Next: checking the grader
+against hand-graded answers.
 
 ## How it works
 
 ```text
 LinkedIn ──uv run download──▶ data/raw/*.jsonl ──uv run runner──▶ data/results/results.jsonl
-           (Apify)            one ad per line     (claude -p)      one answer per ad × task
+           (Apify)            one ad per line     (Haiku)          one answer per ad × task
+                                                                          │
+                              report: mean score per model ◀──uv run grade┘
+                              data/results/grades.jsonl          (Opus)
 ```
 
 1. **Download** – `uv run download` fetches job ads from LinkedIn through Apify and saves
@@ -22,21 +25,25 @@ LinkedIn ──uv run download──▶ data/raw/*.jsonl ──uv run runner─�
    answer (`schema.json`), e.g. seniority level, salary, skills. Each call is a separate
    `claude -p` run with no tools and no `CLAUDE.md`.
 3. **Collect** – every answer is appended as one JSON line with the ad ID, the task, a hash of
-   the prompt version, the model, the parsed answer, any error, the cost and the time taken. A rerun skips
-   answers it already has, so you can stop and resume, or edit one prompt and rerun only that.
-4. **Compare** (next step) – check the answers of different prompt versions and models
-   against hand-labelled ads.
+   the prompt version, the model, the parsed answer, any error, the cost and the time taken.
+   A rerun skips answers it already has, so you can stop and resume, or edit one prompt and
+   rerun only that.
+4. **Grade** – `uv run grade` has a stronger model (Opus) check each answer against the ad:
+   strengths, weaknesses, reasoning and a score from 1 to 10. It ends with a report of the
+   mean score per model, task and prompt version.
 
 ```text
 data/
-  config.json              which ads, which model, which tasks
+  config.json              which ads, which models, which tasks
   tasks/<name>/prompt.md   the prompt for one task
   tasks/<name>/schema.json the JSON Schema its answer must match
-  raw/                     downloaded ads            (not in git)
-  results/                 answers + prompt versions (not in git)
+  grader/prompt.md         the grader's instructions and 1–10 scale
+  grader/schema.json       the shape of a grade
+  raw/                     downloaded ads                     (not in git)
+  results/                 answers, grades, prompt versions   (not in git)
 ```
 
-Ads and results never go to git; the config and tasks do.
+Ads, answers and grades never go to git; the config, tasks and grader prompt do.
 
 ## Setup
 
@@ -132,14 +139,14 @@ any folder inside the experiment.
 ```sh
 uv run runner --limit 2                          # try it on 2 ads first (6 calls)
 uv run runner                                    # all ads in data/raw/
-uv run runner --config data/config-haiku.json    # another config, e.g. a different model
+uv run runner --config data/config-sonnet.json   # another config, e.g. a different model
 ```
 
 ```text
 ok      4492736757 level
 ok      4492736757 salary
 ...
-Done: 6 ok, 0 failed, 0 skipped, $0.1185 spent; results in data/results/results.jsonl
+Done: 6 ok, 0 failed, 0 skipped, $0.0059 spent; results in data/results/results.jsonl
 ```
 
 ### Config
@@ -150,8 +157,12 @@ Done: 6 ok, 0 failed, 0 skipped, $0.1185 spent; results in data/results/results.
   "output": "data/results/results.jsonl",
   "id_field": "id",
   "text_field": "description",
-  "model": "sonnet",
-  "tasks": ["level", "salary", "skills"]
+  "model": "haiku",
+  "tasks": ["level", "salary", "skills"],
+  "grader": {
+    "model": "claude-opus-5-5",
+    "output": "data/results/grades.jsonl"
+  }
 }
 ```
 
@@ -162,6 +173,11 @@ Done: 6 ok, 0 failed, 0 skipped, $0.1185 spent; results in data/results/results.
 | `id_field` / `text_field` | which ad fields hold the ID and the text sent to the model |
 | `model` | passed to `claude --model` (`sonnet`, `opus`, `haiku` or a full model name) |
 | `tasks` | task names: folders in `data/tasks/` |
+| `grader.model` | the grading model; a full name keeps scores comparable over time |
+| `grader.output` | JSONL file the grades are appended to |
+
+One config runs one model. To compare models, change `model` (or use a second config) and
+run again: answers and grades are kept per model, and the report shows each model apart.
 
 Paths are relative to the experiment folder. Before it starts, the runner checks that every
 task folder has `prompt.md` and `schema.json` and that every schema is valid JSON.
@@ -219,8 +235,76 @@ even after editing the task.
 
 ### Cost
 
-About $0.02 per call with Sonnet (roughly $0.06 per ad for three tasks) and about $0.001
-with Haiku.
+About $0.001 per call with Haiku (roughly $0.003 per ad for three tasks) and about $0.02
+with Sonnet.
+
+## Grading the answers
+
+`uv run grade` sends each answer to the grader model (Opus) and appends one grade per answer
+to `data/results/grades.jsonl`, then prints a report.
+
+```sh
+uv run grade --limit 2    # grade 2 answers first and check the cost
+uv run grade              # grade every answer that has no grade yet
+uv run grade --report     # only print the report; no calls, no cost
+```
+
+```text
+ 8/10  sonnet 4492736757 level
+10/10  sonnet 4492736757 salary
+Graded: 2 ok, 0 failed, 0 already graded, $0.0881 spent; grades in data/results/grades.jsonl
+
+Grader: claude-opus-5-5, prompt ade47a70fc06
+model                task       prompt         n  mean  min  max  pending  failed
+haiku                ALL                       0     -    -    -        6       0
+sonnet               level      2ca8ded1a62f   1   8.0    8    8        3       0
+sonnet               salary     ee44687b6929   1  10.0   10   10        3       0
+sonnet               ALL                       2   9.0    8   10       10       0
+```
+
+In the report, `n` is the number of graded answers, `pending` the answers not graded yet,
+and `failed` the extractions that returned an error. Failed extractions aren't graded and
+don't count toward the mean, but they show up, so a model that often fails doesn't look good.
+
+### What the grader sees
+
+For each answer, `data/grader/prompt.md` is the prompt and stdin holds four tagged parts:
+
+```text
+<task_prompt> the prompt the answer was made with </task_prompt>
+<schema>      the JSON Schema it had to match      </schema>
+<job_ad>      the ad text                          </job_ad>
+<answer>      the model's answer as JSON           </answer>
+```
+
+- The task prompt and schema come from the snapshot in `data/results/prompts/<hash>.json`, so
+  an old answer is graded against the prompt that produced it, not the current one.
+- The grader isn't told which model wrote the answer, so the grade is blind.
+- The prompt tells it to check correctness, completeness and following the task, with a 1–10
+  scale. Any invented value caps the score at 3.
+
+### Grades
+
+```json
+{"offer_id": "4492736757", "task": "level", "prompt_hash": "2ca8ded1a62f",
+ "model": "sonnet", "model_used": "claude-sonnet-5-5",
+ "grader_model": "claude-opus-5-5", "grader_model_used": "claude-opus-5-5",
+ "grader_hash": "ade47a70fc06",
+ "strengths": ["The evidence quote ... matches the ad's Requirements word for word.", "..."],
+ "weaknesses": ["The title is just \"ML Engineer\" with no seniority word. ...", "..."],
+ "reasoning": "The answer is supported by the ad and nothing in it is invented. ...",
+ "score": 8, "error": null, "cost_usd": 0.0567, "duration_s": 8.39,
+ "created_at": "2026-12-20T17:50:13"}
+```
+
+`grader_hash` is a hash of the grader prompt and schema. A rerun skips answers that already
+have a grade from the same `grader_hash` and `grader_model`; editing the grader prompt grades
+everything again, and the report only uses grades from the current grader.
+
+### Cost
+
+About $0.03–0.06 per grade with Opus, so grading costs much more than extracting with Haiku.
+Use `--limit` to try a change on a few answers first.
 
 ## Development
 
