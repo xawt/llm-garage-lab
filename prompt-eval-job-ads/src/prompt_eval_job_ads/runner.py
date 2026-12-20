@@ -50,6 +50,16 @@ class Config:
     tasks: list[Task]
 
 
+@dataclass
+class CallResult:
+    """What one `claude -p` call gave back."""
+
+    output: Any = None
+    cost_usd: float | None = None
+    model_used: str | None = None  # the model that answered, e.g. "claude-sonnet-5-5"
+    error: str | None = None
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line."""
     parser = argparse.ArgumentParser(
@@ -173,10 +183,16 @@ def done_keys(output: Path) -> set[tuple[str, str, str, str]]:
     return keys
 
 
-def call_claude(
-    task: Task, text: str, model: str, cwd: str
-) -> tuple[Any, float | None, str | None]:
-    """Run one task on one ad text in an empty folder; return (output, cost_usd, error)."""
+def answering_model(result: dict[str, Any]) -> str | None:
+    """Return the model that wrote the answer: the one in modelUsage with the most output."""
+    usage = result.get("modelUsage")
+    if not isinstance(usage, dict) or not usage:
+        return None
+    return max(usage, key=lambda m: (usage[m] or {}).get("outputTokens", 0))
+
+
+def call_claude(task: Task, text: str, model: str, cwd: str) -> CallResult:
+    """Run one task on one ad text in an empty folder."""
     argv = [
         "claude", "-p", task.prompt,
         "--output-format", "json",
@@ -199,9 +215,9 @@ def call_claude(
             cwd=cwd,
         )
     except subprocess.TimeoutExpired:
-        return None, None, f"timeout after {TIMEOUT_S} s"
+        return CallResult(error=f"timeout after {TIMEOUT_S} s")
     except FileNotFoundError:
-        return None, None, "claude CLI not found on PATH"
+        return CallResult(error="claude CLI not found on PATH")
 
     try:
         result = json.loads(proc.stdout)
@@ -209,15 +225,17 @@ def call_claude(
         result = None
     if not isinstance(result, dict):
         detail = (proc.stderr or proc.stdout).strip()[-300:]
-        return None, None, f"exit {proc.returncode}, no JSON result: {detail}"
+        return CallResult(error=f"exit {proc.returncode}, no JSON result: {detail}")
 
-    cost = result.get("total_cost_usd")
+    call = CallResult(cost_usd=result.get("total_cost_usd"), model_used=answering_model(result))
     if proc.returncode != 0 or result.get("is_error"):
         detail = str(result.get("result") or result.get("subtype") or "")[:300]
-        return None, cost, f"exit {proc.returncode}, is_error: {detail}"
-    if "structured_output" not in result:
-        return None, cost, "no structured_output in the result"
-    return result["structured_output"], cost, None
+        call.error = f"exit {proc.returncode}, is_error: {detail}"
+    elif "structured_output" not in result:
+        call.error = "no structured_output in the result"
+    else:
+        call.output = result["structured_output"]
+    return call
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -242,12 +260,12 @@ def run(argv: list[str] | None = None) -> int:
                     continue
                 created_at = datetime.now().isoformat(timespec="seconds")
                 started = time.monotonic()
-                output, cost, error = None, None, f"ad has no {cfg.text_field!r} text"
+                call = CallResult(error=f"ad has no {cfg.text_field!r} text")
                 if isinstance(text, str) and text.strip():
                     for _ in range(ATTEMPTS):
-                        output, cost, error = call_claude(task, text, cfg.model, empty_dir)
-                        cost_total += cost or 0.0
-                        if error is None:
+                        call = call_claude(task, text, cfg.model, empty_dir)
+                        cost_total += call.cost_usd or 0.0
+                        if call.error is None:
                             break
                 record = {
                     "offer_id": offer_id,
@@ -256,20 +274,21 @@ def run(argv: list[str] | None = None) -> int:
                     "schema": task.schema_path,
                     "prompt_hash": task.prompt_hash,
                     "model": cfg.model,
-                    "output": output,
-                    "error": error,
-                    "cost_usd": cost,
+                    "model_used": call.model_used,
+                    "output": call.output,
+                    "error": call.error,
+                    "cost_usd": call.cost_usd,
                     "duration_s": round(time.monotonic() - started, 2),
                     "created_at": created_at,
                 }
                 out.write(json.dumps(record, ensure_ascii=False) + "\n")
                 out.flush()
-                if error is None:
+                if call.error is None:
                     ok += 1
                     print(f"ok      {offer_id} {task.name}")
                 else:
                     failed += 1
-                    print(f"failed  {offer_id} {task.name}: {error}", file=sys.stderr)
+                    print(f"failed  {offer_id} {task.name}: {call.error}", file=sys.stderr)
 
     print(
         f"Done: {ok} ok, {failed} failed, {skipped} skipped, "

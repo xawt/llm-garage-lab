@@ -199,7 +199,7 @@ One line per ad × task:
 ```json
 {"offer_id": "4492736757", "task": "level",
  "prompt": "data/tasks/level/prompt.md", "schema": "data/tasks/level/schema.json",
- "prompt_hash": "2ca8ded1a62f", "model": "sonnet",
+ "prompt_hash": "2ca8ded1a62f", "model": "sonnet", "model_used": "claude-sonnet-5-5",
  "output": {"level": "senior", "evidence": "4+ years in software engineering or ML..."},
  "error": null, "cost_usd": 0.0236, "duration_s": 3.3, "created_at": "2026-12-20T14:10:35"}
 ```
@@ -207,6 +207,11 @@ One line per ad × task:
 `prompt_hash` is a hash of the prompt and schema text. A rerun skips results that
 succeeded with the same `offer_id`, `task`, `prompt_hash` and `model`; editing a prompt or
 schema, or changing the model, runs that task again.
+
+`model` is the name from the config; `model_used` is the model that actually answered,
+from `claude -p`'s `modelUsage`. An alias such as `sonnet` moves to each new Sonnet
+release, while the rerun check still sees the same name and skips. To pin a model, put its
+full name in the config, e.g. `"model": "claude-sonnet-5-5"`.
 
 The first time a version is used, its prompt and schema are saved to
 `data/results/prompts/<prompt_hash>.json`, so you can see which text gave an old answer
