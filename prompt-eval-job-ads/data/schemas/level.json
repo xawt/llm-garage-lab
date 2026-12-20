@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "properties": {
+    "level": {
+      "type": "string",
+      "enum": ["intern", "junior", "mid", "senior", "lead", "principal", "unknown"]
+    },
+    "evidence": { "type": ["string", "null"] }
+  },
+  "required": ["level", "evidence"],
+  "additionalProperties": false
+}

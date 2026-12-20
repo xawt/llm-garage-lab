@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "properties": {
+    "must_have": { "type": "array", "items": { "type": "string" } },
+    "nice_to_have": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["must_have", "nice_to_have"],
+  "additionalProperties": false
+}

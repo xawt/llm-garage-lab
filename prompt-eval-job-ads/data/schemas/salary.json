@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "properties": {
+    "min": { "type": ["number", "null"] },
+    "max": { "type": ["number", "null"] },
+    "currency": { "type": ["string", "null"] },
+    "period": { "type": ["string", "null"], "enum": ["hour", "day", "month", "year", null] },
+    "gross_or_net": { "type": ["string", "null"], "enum": ["gross", "net", null] }
+  },
+  "required": ["min", "max", "currency", "period", "gross_or_net"],
+  "additionalProperties": false
+}
