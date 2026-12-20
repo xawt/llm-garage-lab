@@ -306,6 +306,54 @@ everything again, and the report only uses grades from the current grader.
 About $0.03–0.06 per grade with Opus, so grading costs much more than extracting with Haiku.
 Use `--limit` to try a change on a few answers first.
 
+## Ideas
+
+Not built yet; collected along the way.
+
+### Trusting the grader
+
+- **Calibrate against hand grades** – grade a handful of answers yourself and compare them
+  with Opus. The only way to know whether the grader can be trusted.
+- **Check grading stability** – grade the same answer 2–3 times and look at the spread of
+  scores.
+- **Pairwise comparison** – show the grader two answers (e.g. Haiku and Sonnet) side by side
+  and ask which is better; often more reliable than an absolute 1–10 score.
+- **Programmatic checks** – no model needed, e.g. do the salary numbers or the `evidence`
+  quote actually appear in the ad text. Free and deterministic.
+- **Rubric per task** – an optional `data/tasks/<name>/rubric.md` with criteria the grader
+  adds to its shared prompt.
+
+### Lower cost
+
+- **A short `--system-prompt`** – replaces Claude Code's own system prompt (about 3,500
+  tokens per call), probably the biggest saving per call.
+- **One call per ad** – merge the task schemas so the ad and the system prompt are sent once
+  instead of once per task, at the cost of grading tasks separately.
+- **The Messages API directly** – no agent overhead and exact token counts; needs an API key
+  and is billed per call.
+
+### Runner
+
+- **Parallel calls** – a `--jobs N` option to run several calls at once.
+- **`--dry-run`** – print the commands and prompts without calling the model.
+- **Confirm no `CLAUDE.md` reaches the model** – one call that asks the model what it sees
+  in its context, with and without `CLAUDE_CODE_DISABLE_CLAUDE_MDS`.
+- **Unit tests** – with a fake `claude`: prompt hashes, config errors, skipping done
+  results, retries, `check_grade`, and the report numbers.
+
+### Downloader
+
+More of the Apify actor's filters as options:
+
+- `--exclude` – words that must not appear in the ad, and `--strict` for exact keyword
+  matching
+- `--experience` – experience level
+- `--salary-only` – only ads that state a salary
+- `--description-keyword` – words the description must contain
+- `--min-applicants` – would have to filter after download, and `applicantsCount` is often
+  empty
+- `--job-url` – download specific ads by URL
+
 ## Development
 
 ```sh
