@@ -5,7 +5,29 @@ ads and compare how well each one does.
 
 ## Status
 
-🧪 In progress. Step one is done: a downloader that fetches LinkedIn job ads to work on.
+🧪 In progress. Done: the downloader and the runner. Next: scoring the results against
+hand-labelled ads.
+
+## How it works
+
+```text
+LinkedIn ──uv run download──▶ data/raw/*.jsonl ──uv run runner──▶ data/results/results.jsonl
+           (Apify)            one ad per line     (claude -p)      one answer per ad × task
+```
+
+1. **Download** – `uv run download` fetches job ads from LinkedIn through Apify and saves
+   them to `data/raw/`.
+2. **Run tasks** – `uv run runner config.json` sends each ad to each task in the config.
+   A task is a prompt (`data/prompts/*.md`) plus a JSON Schema for the answer
+   (`data/schemas/*.json`), e.g. seniority level, salary, skills. Each call is a separate
+   `claude -p` run with no tools and no `CLAUDE.md`.
+3. **Collect** – every answer is appended as one JSON line with the ad ID, the task, a hash of
+   the prompt version, the model, the parsed answer, any error and the cost. A rerun skips
+   answers it already has, so you can stop and resume, or edit one prompt and rerun only that.
+4. **Compare** (next step) – check the answers of different prompt versions and models
+   against hand-labelled ads.
+
+Ads and results never go to git; prompts, schemas and the config do.
 
 ## Setup
 
