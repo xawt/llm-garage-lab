@@ -1,29 +1,31 @@
 """Run every task (prompt + JSON schema) from a config on every job ad through `claude -p`."""
 
 import argparse
-import glob
-import hashlib
 import json
-import os
-import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
-PROJECT_DIR = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG = PROJECT_DIR / "data" / "config.json"
+from prompt_eval_job_ads.common import (
+    DEFAULT_CONFIG,
+    PROJECT_DIR,
+    CallResult,
+    ConfigError,
+    call_claude,
+    input_files,
+    prompt_hash,
+    read_config,
+    read_jsonl,
+    read_prompt_and_schema,
+    rel,
+)
+
 TASKS_DIR = PROJECT_DIR / "data" / "tasks"
 TIMEOUT_S = 120
 ATTEMPTS = 2  # the first call plus one retry
-
-
-class ConfigError(Exception):
-    """The config or a file it names is missing or invalid."""
 
 
 @dataclass(frozen=True)
@@ -50,16 +52,6 @@ class Config:
     tasks: list[Task]
 
 
-@dataclass
-class CallResult:
-    """What one `claude -p` call gave back."""
-
-    output: Any = None
-    cost_usd: float | None = None
-    model_used: str | None = None  # the model that answered, e.g. "claude-sonnet-5-5"
-    error: str | None = None
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line."""
     parser = argparse.ArgumentParser(
@@ -79,27 +71,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def prompt_hash(prompt: str, schema: str) -> str:
-    """Return a short hash of the prompt and schema text, so edits count as a new task."""
-    return hashlib.sha256(f"{prompt}\0{schema}".encode()).hexdigest()[:12]
-
-
-def rel(path: Path) -> str:
-    """Return a path relative to the experiment folder, for messages and records."""
-    return str(path.relative_to(PROJECT_DIR)) if path.is_relative_to(PROJECT_DIR) else str(path)
-
-
 def load_task(name: str) -> Task:
     """Read data/tasks/<name>/prompt.md and schema.json, checking the schema is valid JSON."""
     prompt_path, schema_path = TASKS_DIR / name / "prompt.md", TASKS_DIR / name / "schema.json"
-    for p in (prompt_path, schema_path):
-        if not p.is_file():
-            raise ConfigError(f"task {name!r}: file not found: {rel(p)}")
-    prompt = prompt_path.read_text(encoding="utf-8")
-    try:
-        schema = json.dumps(json.loads(schema_path.read_text(encoding="utf-8")))
-    except json.JSONDecodeError as e:
-        raise ConfigError(f"task {name!r}: schema is not valid JSON: {e}") from e
+    prompt, schema = read_prompt_and_schema(prompt_path, schema_path, f"task {name!r}")
     return Task(
         name, rel(prompt_path), rel(schema_path), prompt, schema, prompt_hash(prompt, schema)
     )
@@ -107,20 +82,9 @@ def load_task(name: str) -> Task:
 
 def load_config(path: Path) -> Config:
     """Read the config and check that every file it names exists and every schema is JSON."""
+    raw = read_config(path)
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError as e:
-        raise ConfigError(f"config not found: {path}") from e
-    except json.JSONDecodeError as e:
-        raise ConfigError(f"config is not valid JSON: {path}: {e}") from e
-
-    try:
-        pattern = raw["input"]
-        inputs = [Path(p) for p in sorted(glob.glob(str(PROJECT_DIR / pattern)))]
-        inputs = [p for p in inputs if p.is_file()]
-        if not inputs:
-            raise ConfigError(f"no input files match: {pattern}")
-
+        inputs = input_files(raw["input"])
         names = raw["tasks"]
         if not names:
             raise ConfigError("config has no tasks")
@@ -155,87 +119,15 @@ def save_snapshots(tasks: list[Task], output: Path) -> None:
             path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
 
 
-def read_offers(paths: list[Path]) -> Iterator[dict[str, Any]]:
-    """Yield ads from JSONL files line by line, skipping lines that aren't JSON objects."""
-    for path in paths:
-        with path.open(encoding="utf-8") as f:
-            for n, line in enumerate(f, 1):
-                if not line.strip():
-                    continue
-                try:
-                    offer = json.loads(line)
-                except json.JSONDecodeError:
-                    offer = None
-                if isinstance(offer, dict):
-                    yield offer
-                else:
-                    print(f"warning: skipping bad line {path.name}:{n}", file=sys.stderr)
-
-
 def done_keys(output: Path) -> set[tuple[str, str, str, str]]:
     """Return the (offer_id, task, prompt_hash, model) keys that already succeeded."""
     keys: set[tuple[str, str, str, str]] = set()
     if not output.exists():
         return keys
-    for rec in read_offers([output]):
+    for rec in read_jsonl([output]):
         if rec.get("error") is None:
             keys.add((str(rec["offer_id"]), rec["task"], rec["prompt_hash"], rec["model"]))
     return keys
-
-
-def answering_model(result: dict[str, Any]) -> str | None:
-    """Return the model that wrote the answer: the one in modelUsage with the most output."""
-    usage = result.get("modelUsage")
-    if not isinstance(usage, dict) or not usage:
-        return None
-    return max(usage, key=lambda m: (usage[m] or {}).get("outputTokens", 0))
-
-
-def call_claude(task: Task, text: str, model: str, cwd: str) -> CallResult:
-    """Run one task on one ad text in an empty folder."""
-    argv = [
-        "claude", "-p", task.prompt,
-        "--output-format", "json",
-        "--json-schema", task.schema,
-        "--model", model,
-        "--tools", "",
-        "--restricted",
-        "--strict-mcp-config",
-        "--no-session-persistence",
-    ]  # fmt: skip
-    env = {**os.environ, "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
-    try:
-        proc = subprocess.run(
-            argv,
-            input=text,
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT_S,
-            env=env,
-            cwd=cwd,
-        )
-    except subprocess.TimeoutExpired:
-        return CallResult(error=f"timeout after {TIMEOUT_S} s")
-    except FileNotFoundError:
-        return CallResult(error="claude CLI not found on PATH")
-
-    try:
-        result = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        result = None
-    if not isinstance(result, dict):
-        detail = (proc.stderr or proc.stdout).strip()[-300:]
-        return CallResult(error=f"exit {proc.returncode}, no JSON result: {detail}")
-
-    call = CallResult(cost_usd=result.get("total_cost_usd"), model_used=answering_model(result))
-    if proc.returncode != 0 or result.get("is_error"):
-        detail = str(result.get("result") or result.get("subtype") or "")[:300]
-        call.error = f"exit {proc.returncode}, is_error: {detail}"
-    elif "structured_output" not in result:
-        call.error = "no structured_output in the result"
-    else:
-        call.output = result["structured_output"]
-    return call
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -249,7 +141,7 @@ def run(argv: list[str] | None = None) -> int:
     cost_total = 0.0
     # claude runs in an empty folder, so it finds no project files such as CLAUDE.md
     with tempfile.TemporaryDirectory() as empty_dir, cfg.output.open("a", encoding="utf-8") as out:
-        for i, offer in enumerate(read_offers(cfg.inputs)):
+        for i, offer in enumerate(read_jsonl(cfg.inputs)):
             if args.limit is not None and i >= args.limit:
                 break
             offer_id = str(offer.get(cfg.id_field))
@@ -263,7 +155,9 @@ def run(argv: list[str] | None = None) -> int:
                 call = CallResult(error=f"ad has no {cfg.text_field!r} text")
                 if isinstance(text, str) and text.strip():
                     for _ in range(ATTEMPTS):
-                        call = call_claude(task, text, cfg.model, empty_dir)
+                        call = call_claude(
+                            task.prompt, task.schema, text, cfg.model, empty_dir, TIMEOUT_S
+                        )
                         cost_total += call.cost_usd or 0.0
                         if call.error is None:
                             break
