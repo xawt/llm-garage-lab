@@ -1,3 +1,5 @@
 .venv/
 data/raw/*
 !data/raw/.gitkeep
+data/results/*
+!data/results/.gitkeep
