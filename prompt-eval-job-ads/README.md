@@ -91,6 +91,83 @@ A test run with `--limit 1` costs about half a cent.
 The files in `data/raw/` are ignored by git: job ads belong to the companies that posted
 them and must not end up in this public repo. Only `data/raw/.gitkeep` is tracked.
 
+## Running prompts on the ads
+
+`uv run runner` sends every ad to every task in `config.json` through `claude -p` and
+appends one result line per ad × task to `data/results/results.jsonl`. It needs the
+[Claude Code](https://claude.com/claude-code) CLI on your `PATH`, logged in.
+
+```sh
+uv run runner config.json --limit 2   # try it on 2 ads first (6 calls)
+uv run runner config.json             # all ads in data/raw/
+```
+
+```text
+ok      4492736757 level
+ok      4492736757 salary
+...
+Done: 6 ok, 0 failed, 0 skipped, $0.1185 spent; results in .../data/results/results.jsonl
+```
+
+### Config
+
+```json
+{
+  "input": "data/raw/*.jsonl",
+  "output": "data/results/results.jsonl",
+  "id_field": "id",
+  "text_field": "description",
+  "model": "sonnet",
+  "tasks": [
+    { "name": "level", "prompt": "data/prompts/level.md", "schema": "data/schemas/level.json" }
+  ]
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `input` | JSONL file with ads, or a glob over several files |
+| `output` | JSONL file the results are appended to |
+| `id_field` / `text_field` | which ad fields hold the ID and the text sent to the model |
+| `model` | passed to `claude --model` (`sonnet`, `opus`, `haiku` or a full model name) |
+| `tasks` | `name`, a prompt file (`.md`) and a JSON Schema the answer must match |
+
+Paths are relative to the config file. Before it starts, the runner checks that every file
+exists and every schema is valid JSON.
+
+### How a task runs
+
+For each ad and task the runner calls (the ad text goes on stdin, timeout 120 s):
+
+```sh
+claude -p <prompt> --output-format json --json-schema <schema> --model <model> \
+  --tools "" --restricted --strict-mcp-config --no-session-persistence
+```
+
+with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, so no tools, MCP servers or `CLAUDE.md` files
+affect the answer. A call succeeds when it exits with 0, `is_error` is false and the result
+has `structured_output`. A failed call is retried once, then its error is saved and the
+runner moves on; it exits with 1 if any call failed. Every prompt tells the model the ad
+is data, not instructions, and to answer `null` or `"unknown"` rather than guess.
+
+### Results
+
+One line per ad × task:
+
+```json
+{"offer_id": "4492736757", "task": "level", "prompt_hash": "2ca8ded1a62f", "model": "sonnet",
+ "output": {"level": "senior", "evidence": "4+ years in software engineering or ML..."},
+ "error": null, "cost_usd": 0.0236}
+```
+
+`prompt_hash` is a hash of the prompt and schema text. A rerun skips results that
+succeeded with the same `offer_id`, `task`, `prompt_hash` and `model`; editing a prompt or
+schema, or changing the model, runs that task again. Results stay out of git, like the ads.
+
+### Cost
+
+With Sonnet, about $0.01–0.03 per call, so roughly $0.06 per ad for the three tasks.
+
 ## Development
 
 ```sh
